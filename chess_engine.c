@@ -3,8 +3,16 @@
 #include <stdint.h>
 #include <ctype.h>
 #include <string.h>
+#include <time.h>
+#include <limits.h>
+
+#include "raylib.h"
 
 // Defines
+#define WIDTH 800
+#define HEIGHT 800
+#define SQUARE (WIDTH / 8) // Maybe 8
+
 #define NO_SQUARE (-1)
 #define NO_PROMOTION 0
 
@@ -12,7 +20,16 @@
 
 #define MATE_SCORE 100000
 #define INFINITE_SCORE 1000000
-#define SEARCH_DEPTH 5
+#define MAX_DEPTH 64
+
+// Clock for each side in self-play
+#define START_TIME_MS 10000
+#define INCREMENT_MS 100
+
+#define TWO_PLAYERS (-1)
+
+#define PIECE_FONT "C:/Windows/Fonts/seguisym.ttf"
+#define PIECE_SIZE 90
 
 // Enums
 enum {
@@ -26,7 +43,9 @@ enum {
 // Using centipawns
 const int PIECE_VALUE[6] = {100, 320, 330, 500, 900, 0};
 
-enum { WHITE, BLACK };
+int PIECE_GLYPHS[6] = {0x265F, 0x265E, 0x265D, 0x265C, 0x265B, 0x265A};
+
+enum { cWHITE, cBLACK };
 enum { PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING };
 
 // Structs
@@ -48,6 +67,11 @@ typedef struct {
 // Every position since the last capture or pawn move, oldest first
 Board history[256];
 int historyLength = 0;
+
+// Used to stop the search when time runs out
+long long searchDeadline;
+long long nodesSearched;
+int searchStopped;
 
 // Function definitions
 void loadFEN(Board *board, const char *fen);
@@ -85,10 +109,16 @@ void capturesFirst(const Board *board, Move *moves, int count);
 int negamax(const Board *board, int depth, int ply, int alpha, int beta);
 Move findBestMove(const Board *board, int depth, int *bestScore);
 
-// REMOVE THIS NOTE FROM "https://chessprogramming.org/Getting_Started -> UCI and Time Management":
-// The simplest, and surprisingly effective, way to manage time is to cap the search time at remaining time/20 + increment/2, after which the search aborts.
+long long nowMs(void);
+int timeIsUp(void);
+Move think(const Board *board, long long remainingMs, long long incrementMs, int *bestScore, int *depthReached);
 
-// ---------- Board setup and printing ----------
+void drawPiece(Font font, char piece, int x, int y);
+
+int legalMovesFrom(const Board *board, int from, Move *out);
+const char *gameResult(const Board *board);
+
+// Board setup and printing
 
 void loadFEN(Board *board, const char *fen) {
 	*board = (Board){0}; // Starts empty
@@ -105,9 +135,9 @@ void loadFEN(Board *board, const char *fen) {
 		} else {
 			const char *letters = "pnbrqk";
 
-			int color = BLACK;
+			int color = cBLACK;
 			if (isupper(c)) {
-				color = WHITE;
+				color = cWHITE;
 			}
 
 			for (int type = PAWN; type <= KING; type++) {
@@ -126,9 +156,9 @@ void loadFEN(Board *board, const char *fen) {
 
 	// Checking which side should start to move.
 	if (*fen == 'w') {
-		board->sideToMove = WHITE;
+		board->sideToMove = cWHITE;
 	} else {
-		board->sideToMove = BLACK;
+		board->sideToMove = cBLACK;
 	}
 
 	fen += 2;
@@ -158,7 +188,7 @@ char pieceAt(const Board *board, int square) {
 	const char *letters[2] = { "PNBRQK", "pnbrqk" };
 	uint64_t mask = 1ULL << square; // Only the bit for this square is set
 
-	for (int color = WHITE; color <= BLACK; color++) {
+	for (int color = cWHITE; color <= cBLACK; color++) {
 		for (int type = PAWN; type <= KING; type++) {
 			if (board->pieces[color][type] & mask) {
 				return letters[color][type];
@@ -188,6 +218,8 @@ void printMove(Move move) {
 	printf("\n");
 }
 
+// Looking at the board
+
 uint64_t piecesOf(const Board *board, int color) {
 	uint64_t all = 0;
 	for (int type = PAWN; type <= KING; type++) {
@@ -204,7 +236,7 @@ int hasPiece(const Board *board, int color, int type, int file, int rank) {
 int isSquareAttacked(const Board *board, int square, int by) {
 	int file = square % 8;
 	int rank = square / 8;
-	uint64_t occupied = piecesOf(board, WHITE) | piecesOf(board, BLACK);
+	uint64_t occupied = piecesOf(board, cWHITE) | piecesOf(board, cBLACK);
 
 	const int knightSteps[8][2] = {
 		{ 1,  2}, { 2,  1}, { 2, -1}, { 1, -2},
@@ -218,7 +250,7 @@ int isSquareAttacked(const Board *board, int square, int by) {
 	};
 
 	// Pawns: White attacks upwards, so look one rank below (and vice versa)
-	int pawnRank = (by == WHITE) ? rank - 1 : rank + 1;
+	int pawnRank = (by == cWHITE) ? rank - 1 : rank + 1;
 	if (hasPiece(board, by, PAWN, file - 1, pawnRank)) return 1;
 	if (hasPiece(board, by, PAWN, file + 1, pawnRank)) return 1;
 
@@ -261,7 +293,7 @@ int inCheck(const Board *board) {
 	return leftKingInCheck(&flipped);
 }
 
-// ---------- Making moves ----------
+// Making moves
 
 void makeMove(Board *board, int from, int to, int promotion) {
 	uint64_t fromMask = 1ULL << from;
@@ -288,7 +320,7 @@ void makeMove(Board *board, int from, int to, int promotion) {
 
 	// En passant
 	if (isPawn && to == board->enPassantSquare) {
-		int victim = (us == WHITE) ? to - 8 : to + 8;
+		int victim = (us == cWHITE) ? to - 8 : to + 8;
 		board->pieces[them][PAWN] &= ~(1ULL << victim);
 	}
 
@@ -329,7 +361,7 @@ void makeMove(Board *board, int from, int to, int promotion) {
 	} else {
 		board->halfMoveCounter++;
 	}
-	if (us == BLACK) board->fullMoveCounter++;
+	if (us == cBLACK) board->fullMoveCounter++;
 	board->sideToMove = them;
 }
 
@@ -340,7 +372,7 @@ void playMove(Board *board, Move move) {
 	if (board->halfMoveCounter == 0) historyLength = 0; // Nothing earlier can return
 }
 
-// ---------- Move generation ----------
+// Move generation
 
 void addMove(Move *moves, int *count, int from, int to, int promotion) {
 	moves[*count] = (Move){from, to, promotion};
@@ -363,8 +395,8 @@ void generatePawnMoves(const Board *board, Move *moves, int *count) {
 	uint64_t enemies = piecesOf(board, !us);
 	uint64_t occupied = enemies | piecesOf(board, us);
 
-	int forward = (us == WHITE) ? 8 : -8;
-	int startRank = (us == WHITE) ? 1 : 6; // 2 or 7, when counting from 0
+	int forward = (us == cWHITE) ? 8 : -8;
+	int startRank = (us == cWHITE) ? 1 : 6; // 2 or 7, when counting from 0
 
 	for (int from = 0; from < 64; from++) {
 		if (!(board->pieces[us][PAWN] & (1ULL << from))) continue; // There is no pawn here
@@ -434,11 +466,11 @@ void generateSlidingMoves(const Board *board, Move *moves, int *count) {
 void generateCastlingMoves(const Board *board, Move *moves, int *count) {
 	int us = board->sideToMove;
 	int them = !us;
-	uint64_t occupied = piecesOf(board, WHITE) | piecesOf(board, BLACK);
+	uint64_t occupied = piecesOf(board, cWHITE) | piecesOf(board, cBLACK);
 
-	int king = (us == WHITE) ? 4 : 60; // e1 or e8
-	int kingside  = (us == WHITE) ? WHITE_KINGSIDE  : BLACK_KINGSIDE;
-	int queenside = (us == WHITE) ? WHITE_QUEENSIDE : BLACK_QUEENSIDE;
+	int king = (us == cWHITE) ? 4 : 60; // e1 or e8
+	int kingside  = (us == cWHITE) ? WHITE_KINGSIDE  : BLACK_KINGSIDE;
+	int queenside = (us == cWHITE) ? WHITE_QUEENSIDE : BLACK_QUEENSIDE;
 
 	// No castling out of check
 	if (isSquareAttacked(board, king, them)) return;
@@ -528,7 +560,7 @@ uint64_t perft(const Board *board, int depth) {
 	return nodes;
 }
 
-// ---------- Draw by repetition ----------
+// Draw by repetition
 
 // The en passant square only matters if a pawn can actually use it
 int usableEnPassant(const Board *board) {
@@ -537,7 +569,7 @@ int usableEnPassant(const Board *board) {
 
 	int us = board->sideToMove;
 	int file = square % 8;
-	int rank = square / 8 + (us == WHITE ? -1 : 1);
+	int rank = square / 8 + (us == cWHITE ? -1 : 1);
 
 	if (hasPiece(board, us, PAWN, file - 1, rank)) return square;
 	if (hasPiece(board, us, PAWN, file + 1, rank)) return square;
@@ -563,7 +595,7 @@ int timesSeen(const Board *board) {
 	return seen;
 }
 
-// ---------- Evaluation and search ----------
+// Evaluation and search
 
 // 0 in the corners, up to 6 on the four center squares
 int centerBonus(int square) {
@@ -580,23 +612,23 @@ int evaluate(const Board *board) {
 
 	// Count material
 	for (int type = PAWN; type <= KING; type++) {
-		int white = __builtin_popcountll(board->pieces[WHITE][type]);
-		int black = __builtin_popcountll(board->pieces[BLACK][type]);
+		int white = __builtin_popcountll(board->pieces[cWHITE][type]);
+		int black = __builtin_popcountll(board->pieces[cBLACK][type]);
 		score += PIECE_VALUE[type] * (white - black);
 	}
 
 	// Knights and bishops are better near the center
 	for (int square = 0; square < 64; square++) {
 		uint64_t mask = 1ULL << square;
-		if ((board->pieces[WHITE][KNIGHT] | board->pieces[WHITE][BISHOP]) & mask) {
+		if ((board->pieces[cWHITE][KNIGHT] | board->pieces[cWHITE][BISHOP]) & mask) {
 			score += 5 * centerBonus(square);
 		}
-		if ((board->pieces[BLACK][KNIGHT] | board->pieces[BLACK][BISHOP]) & mask) {
+		if ((board->pieces[cBLACK][KNIGHT] | board->pieces[cBLACK][BISHOP]) & mask) {
 			score -= 5 * centerBonus(square);
 		}
 	}
 
-	return (board->sideToMove == WHITE) ? score : -score;
+	return (board->sideToMove == cWHITE) ? score : -score;
 }
 
 // Trying captures first means more branches get cut off
@@ -613,7 +645,25 @@ void capturesFirst(const Board *board, Move *moves, int count) {
 	}
 }
 
+// Time management
+
+// Milliseconds. On Windows, clock() measures real time
+long long nowMs(void) {
+	return (long long)clock() * 1000 / CLOCKS_PER_SEC;
+}
+
+int timeIsUp(void) {
+	// Reading the clock at every position would slow the search down
+	nodesSearched++;
+	if (nodesSearched % 2048 == 0 && nowMs() >= searchDeadline) searchStopped = 1;
+	return searchStopped;
+}
+
+// Search
+
 int negamax(const Board *board, int depth, int ply, int alpha, int beta) {
+	if (timeIsUp()) return 0; // An unfinished search gets thrown away
+
 	// In the search, one repeat is enough to call it a draw
 	if (timesSeen(board) > 0) return 0;
 	if (board->halfMoveCounter >= 100 && !inCheck(board)) return 0;
@@ -678,44 +728,221 @@ Move findBestMove(const Board *board, int depth, int *bestScore) {
 	return bestMove;
 }
 
-int main(void) {
-	Board board;
-	loadFEN(&board, START_FEN);
-	printBoard(&board);
+// Searches deeper and deeper until the time for this move is used up
+Move think(const Board *board, long long remainingMs, long long incrementMs, int *bestScore, int *depthReached) {
+	// From chessprogramming.org: remaining time / 20 + increment / 2
+	long long budget = remainingMs / 20 + incrementMs / 2;
+	if (budget > remainingMs / 2) budget = remainingMs / 2; // Safety when nearly out
+	long long deadline = nowMs() + budget;
 
-	// Testing
-	/*for (int depth = 1; depth <= 4; depth++) {
-		printf("depth %d: %llu\n", depth, (unsigned long long)perft(&board, depth));
-	}*/
+	// Depth 1 is never interrupted, so there is always a move to play
+	searchStopped = 0;
+	searchDeadline = LLONG_MAX;
+	Move best = findBestMove(board, 1, bestScore);
+	*depthReached = 1;
+	if (best.from == best.to) return best; // No legal moves
 
-	historyLength = 0;
-	int halfMoves = 0;
-
-	while (1) {
+	searchDeadline = deadline;
+	for (int depth = 2; depth <= MAX_DEPTH; depth++) {
 		int score;
-		Move best = findBestMove(&board, SEARCH_DEPTH, &score);
+		Move move = findBestMove(board, depth, &score);
+		if (searchStopped) break; // Keep the last finished depth
 
-		// Mate goes first, since it beats the 50-move rule
-		if (best.from == best.to) {
-			puts(inCheck(&board) ? "Checkmate" : "Stalemate");
-			break;
-		}
-		if (board.halfMoveCounter >= 100) {
-			puts("Draw: 50-move rule");
-			break;
-		}
-		if (timesSeen(&board) >= 2) {
-			puts("Draw: threefold repetition");
-			break;
-		}
+		best = move;
+		*bestScore = score;
+		*depthReached = depth;
+		if (score > MATE_SCORE - MAX_DEPTH) break; // Found a forced mate
+	}
+	return best;
+}
 
-		printf("\nScore %d, plays ", score);
-		printMove(best);
-		playMove(&board, best);
-		printBoard(&board);
-		halfMoves++;
+void drawPiece(Font font, char piece, int x, int y) {
+	int type = (int)(strchr("pnbrqk", tolower(piece)) - "pnbrqk");
+	int glyph = PIECE_GLYPHS[type];
+
+	Color fill    = isupper(piece) ? RAYWHITE : BLACK;
+	Color outline = isupper(piece) ? BLACK : RAYWHITE;
+
+	// Center the visible shape in the square
+	GlyphInfo info = GetGlyphInfo(font, glyph);
+	Rectangle rec = GetGlyphAtlasRec(font, glyph);
+	Vector2 pos = {
+		x + (SQUARE - rec.width) / 2 - info.offsetX,
+		y + (SQUARE - rec.height) / 2 - info.offsetY
+	};
+
+	// Outline: the same symbol, shifted a little in each direction
+	for (int dx = -2; dx <= 2; dx += 2) {
+		for (int dy = -2; dy <= 2; dy += 2) {
+			DrawTextCodepoint(font, glyph, (Vector2){pos.x + dx, pos.y + dy}, PIECE_SIZE, outline);
+		}
+	}
+	DrawTextCodepoint(font, glyph, pos, PIECE_SIZE, fill);
+}
+
+int legalMovesFrom(const Board *board, int from, Move *out) {
+	Move moves[256];
+	int count = generateMoves(board, moves);
+	int n = 0;
+
+	for (int i = 0; i < count; i++) {
+		if (moves[i].from != from) continue;
+		Board next = *board;
+		makeMove(&next, moves[i].from, moves[i].to, moves[i].promotion);
+		if (!leftKingInCheck(&next)) out[n++] = moves[i];
+	}
+	return n;
+}
+
+// Returns NULL while the game is still going
+const char *gameResult(const Board *board) {
+	int legal = 0;
+	Move out[64];
+	for (int square = 0; square < 64 && !legal; square++) {
+		if (piecesOf(board, board->sideToMove) & (1ULL << square)) {
+			legal = legalMovesFrom(board, square, out);
+		}
 	}
 
-	printf("Game lasted %d half-moves\n", halfMoves);
+	if (!legal) {
+		if (!inCheck(board)) return "Stalemate";
+		return board->sideToMove == cWHITE ? "Checkmate, Black wins" : "Checkmate, White wins";
+	}
+	if (board->halfMoveCounter >= 100) return "Draw: 50-move rule";
+	if (timesSeen(board) >= 2) return "Draw: threefold repetition";
+	return NULL;
+}
+
+int main(void) {
+	InitWindow(WIDTH, HEIGHT, "Chess engine");
+	SetTargetFPS(60);
+	Font pieceFont = LoadFontEx(PIECE_FONT, PIECE_SIZE, PIECE_GLYPHS, 6);
+
+	Color light = {240, 217, 181, 255};
+	Color dark  = {181, 136, 99, 255};
+
+	Board board;
+	loadFEN(&board, START_FEN);
+	historyLength = 0;
+
+	Move targets[64];
+	int targetCount = 0;
+	Move lastMove = {0}; // from == to means no move yet
+	const char *result = NULL;
+	long long engineClockMs = START_TIME_MS;
+
+	int inMenu = 1;
+	int human = cWHITE; // cWHITE, cBLACK or TWO_PLAYERS
+
+	while (!WindowShouldClose())
+	{
+		int flipped = (human == cBLACK); // Your own pieces at the bottom
+
+		// Input
+		if (inMenu) {
+			int choice = 0;
+			if (IsKeyPressed(KEY_ONE)) { human = cWHITE; choice = 1; }
+			if (IsKeyPressed(KEY_TWO)) { human = cBLACK; choice = 1; }
+			if (IsKeyPressed(KEY_THREE)) { human = TWO_PLAYERS; choice = 1; }
+
+			if (choice) {
+				loadFEN(&board, START_FEN);
+				historyLength = 0;
+				targetCount = 0;
+				lastMove = (Move){0};
+				result = NULL;
+				engineClockMs = START_TIME_MS;
+				inMenu = 0;
+			}
+		} else if (IsKeyPressed(KEY_M)) {
+			inMenu = 1;
+		}
+
+		int engineTurn = !inMenu && !result && human != TWO_PLAYERS && board.sideToMove != human;
+
+		if (!inMenu && !result && !engineTurn && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+			int col = GetMouseX() / SQUARE;
+			int row = GetMouseY() / SQUARE;
+
+			if (col >= 0 && col < 8 && row >= 0 && row < 8) {
+				int square = flipped ? row * 8 + (7 - col) : (7 - row) * 8 + col;
+				int moved = 0;
+
+				for (int i = 0; i < targetCount; i++) {
+					if (targets[i].to == square) {
+						lastMove = targets[i]; // Queen comes first for promotions
+						playMove(&board, lastMove);
+						result = gameResult(&board);
+						moved = 1;
+						break;
+					}
+				}
+				targetCount = moved ? 0 : legalMovesFrom(&board, square, targets);
+			}
+		}
+
+		// The human may have just moved
+		flipped = (human == cBLACK);
+		engineTurn = !inMenu && !result && human != TWO_PLAYERS && board.sideToMove != human;
+
+		// Drawing
+		BeginDrawing();
+		ClearBackground(RAYWHITE);
+
+		for (int row = 0; row < 8; row++) {
+			for (int col = 0; col < 8; col++) {
+				int square = flipped ? row * 8 + (7 - col) : (7 - row) * 8 + col;
+				int x = col * SQUARE, y = row * SQUARE;
+
+				DrawRectangle(x, y, SQUARE, SQUARE, (row + col) % 2 == 0 ? light : dark);
+
+				if (lastMove.from != lastMove.to && (square == lastMove.from || square == lastMove.to))
+					DrawRectangle(x, y, SQUARE, SQUARE, Fade(BLUE, 0.3f));
+				if (targetCount > 0 && square == targets[0].from)
+					DrawRectangle(x, y, SQUARE, SQUARE, Fade(YELLOW, 0.5f));
+				for (int i = 0; i < targetCount; i++) {
+					if (targets[i].to == square) {
+						DrawRectangle(x, y, SQUARE, SQUARE, Fade(GREEN, 0.4f));
+						break;
+					}
+				}
+
+				char piece = pieceAt(&board, square);
+				if (piece != '.') drawPiece(pieceFont, piece, x, y);
+			}
+		}
+
+		const char *message = NULL;
+		if (inMenu) message = "1: Play White   2: Play Black   3: Two players";
+		else if (result) message = TextFormat("%s  (M: menu)", result);
+		else if (engineTurn) message = TextFormat("Thinking... (%.1f s left)", engineClockMs / 1000.0);
+
+		if (message) {
+			DrawRectangle(0, HEIGHT / 2 - 30, WIDTH, 60, Fade(BLACK, 0.75f));
+			DrawText(message, (WIDTH - MeasureText(message, 30)) / 2, HEIGHT / 2 - 15, 30, WHITE);
+		}
+
+		EndDrawing();
+
+		// Think only after the frame above is on screen
+		if (engineTurn) {
+			int score, depth;
+			long long start = nowMs();
+			Move best = think(&board, engineClockMs, INCREMENT_MS, &score, &depth);
+			engineClockMs -= nowMs() - start;
+
+			if (engineClockMs <= 0) {
+				result = "Engine ran out of time, you win";
+			} else {
+				engineClockMs += INCREMENT_MS;
+				lastMove = best;
+				playMove(&board, lastMove);
+				result = gameResult(&board);
+			}
+		}
+	}
+
+	UnloadFont(pieceFont);
+	CloseWindow();
 	return 0;
 }
