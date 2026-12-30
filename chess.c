@@ -51,16 +51,24 @@ void loadFEN(Board *board, const char *fen);
 
 char pieceAt(const Board *board, int square);
 uint64_t piecesOf(const Board *board, int color);
+int hasPiece(const Board *board, int color, int type, int file, int rank);
+int isSquareAttacked(const Board *board, int square, int by);
+int leftKingInCheck(const Board *board);
 
 void printBoard(const Board *board);
 
 void makeMove(Board *board, int from, int to, int promotion);
+
 void addPawnMove(Move *moves, int *count, int from, int to);
 void generatePawnMoves(const Board *board, Move *moves, int *count);
 void generateSlidingMoves(const Board *board, Move *moves, int *count);
+void generateCastlingMoves(const Board *board, Move *moves, int *count);
+
 void addMove(Move *moves, int *count, int from, int to, int promotion);
 int generateMoves(const Board *board, Move *moves);
 void printMove(Move move);
+
+uint64_t perft(const Board *board, int depth);
 
 //int evaluate(const Board *board);
 
@@ -151,6 +159,63 @@ uint64_t piecesOf(const Board *board, int color) {
 		all |= board->pieces[color][type];
 	}
 	return all;
+}
+
+int hasPiece(const Board *board, int color, int type, int file, int rank) {
+	if (file < 0 || file > 7 || rank < 0 || rank > 7) return 0;
+	return (board->pieces[color][type] & (1ULL << (rank * 8 + file))) != 0;
+}
+
+int isSquareAttacked(const Board *board, int square, int by) {
+	int file = square % 8;
+	int rank = square / 8;
+	uint64_t occupied = piecesOf(board, WHITE) | piecesOf(board, BLACK);
+
+	const int knightSteps[8][2] = {
+		{ 1,  2}, { 2,  1}, { 2, -1}, { 1, -2},
+		{-1, -2}, {-2, -1}, {-2,  1}, {-1,  2}
+	};
+	
+	// Four straight, then four diagonal
+	const int directions[8][2] = {
+		{1, 0}, {-1, 0}, {0, 1}, {0, -1},
+		{1, 1}, {1, -1}, {-1, 1}, {-1, -1}
+	};
+
+	// Pawns: White attacks upwards, so look one rank below (and vice versa)
+	int pawnRank = (by == WHITE) ? rank - 1 : rank + 1;
+	if (hasPiece(board, by, PAWN, file - 1, pawnRank)) return 1;
+	if (hasPiece(board, by, PAWN, file + 1, pawnRank)) return 1;
+
+	for (int i = 0; i < 8; i++) {
+		if (hasPiece(board, by, KNIGHT, file + knightSteps[i][0], rank + knightSteps[i][1])) return 1;
+		if (hasPiece(board, by, KING, file + directions[i][0], rank + directions[i][1])) return 1;
+
+		// Sliding pieces: walk outwards until something is in the way
+		int slider = (i < 4) ? ROOK : BISHOP;
+		int f = file + directions[i][0];
+		int r = rank + directions[i][1];
+		while (f >= 0 && f < 8 && r >= 0 && r < 8) {
+			if (occupied & (1ULL << (r * 8 + f))) {
+				if (hasPiece(board, by, slider, f, r)) return 1;
+				if (hasPiece(board, by, QUEEN, f, r)) return 1;
+				break;
+			}
+			f += directions[i][0];
+			r += directions[i][1];
+		}
+	}
+	return 0;
+}
+
+int leftKingInCheck(const Board *board) {
+	int mover = !board->sideToMove;
+	for (int square = 0; square < 64; square++) {
+		if (board->pieces[mover][KING] & (1ULL << square)) {
+			return isSquareAttacked(board, square, board->sideToMove);
+		}
+	}
+	return 0;
 }
 
 void printBoard(const Board *board) {
@@ -320,6 +385,35 @@ void generateSlidingMoves(const Board *board, Move *moves, int *count) {
 	}
 }
 
+void generateCastlingMoves(const Board *board, Move *moves, int *count) {
+	int us = board->sideToMove;
+	int them = !us;
+	uint64_t occupied = piecesOf(board, WHITE) | piecesOf(board, BLACK);
+
+	int king = (us == WHITE) ? 4 : 60; // e1 or e8
+	int kingside  = (us == WHITE) ? WHITE_KINGSIDE  : BLACK_KINGSIDE;
+	int queenside = (us == WHITE) ? WHITE_QUEENSIDE : BLACK_QUEENSIDE;
+
+	// No castling out of check
+	if (isSquareAttacked(board, king, them)) return;
+
+	// Kingside: f and g must be empty and safe
+	if ((board->castlingRights & kingside)
+		&& !(occupied & ((1ULL << (king + 1)) | (1ULL << (king + 2))))
+		&& !isSquareAttacked(board, king + 1, them)
+		&& !isSquareAttacked(board, king + 2, them)) {
+		addMove(moves, count, king, king + 2, NO_PROMOTION);
+	}
+
+	// Queenside: b, c and d must be empty, but only c and d must be safe
+	if ((board->castlingRights & queenside)
+		&& !(occupied & ((1ULL << (king - 1)) | (1ULL << (king - 2)) | (1ULL << (king - 3))))
+		&& !isSquareAttacked(board, king - 1, them)
+		&& !isSquareAttacked(board, king - 2, them)) {
+		addMove(moves, count, king, king - 2, NO_PROMOTION);
+	}
+}
+
 void addMove(Move *moves, int *count, int from, int to, int promotion) {
 	moves[*count] = (Move){from, to, promotion};
 	(*count)++;
@@ -371,6 +465,7 @@ int generateMoves(const Board *board, Move *moves) {
 
 	generatePawnMoves(board, moves, &count);
 	generateSlidingMoves(board, moves, &count);
+	generateCastlingMoves(board, moves, &count);
 	return count;
 }
 
@@ -380,15 +475,31 @@ void printMove(Move move) {
 	printf("\n");
 }
 
+uint64_t perft(const Board *board, int depth) {
+	if (depth == 0) return 1;
+
+	Move moves[256];
+	int count = generateMoves(board, moves);
+	uint64_t nodes = 0;
+
+	for (int i = 0; i < count; i++) {
+		Board next = *board; // A copy, so there's nothing to undo
+		makeMove(&next, moves[i].from, moves[i].to, moves[i].promotion);
+
+		if (!leftKingInCheck(&next)) {
+			nodes += perft(&next, depth - 1);
+		}
+	}
+	return nodes;
+}
+
 int main(void) {
 	Board board;
-	Move moves[256];
-	//loadFEN(&board, START_FEN);
-	loadFEN(&board, "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
+	loadFEN(&board, START_FEN);
 
-	int count = generateMoves(&board, moves);
-	for (int i = 0; i < count; i++) printMove(moves[i]);
-	printf("%d moves\n", count);
+	for (int depth = 1; depth <= 4; depth++) {
+		printf("depth %d: %llu\n", depth, (unsigned long long)perft(&board, depth));
+	}
 
 	return 0;
 }
