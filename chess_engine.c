@@ -2,12 +2,17 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <ctype.h>
+#include <string.h>
 
 // Defines
 #define NO_SQUARE (-1)
 #define NO_PROMOTION 0
 
 #define START_FEN "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+#define MATE_SCORE 100000
+#define INFINITE_SCORE 1000000
+#define SEARCH_DEPTH 5
 
 // Enums
 enum {
@@ -18,14 +23,8 @@ enum {
 	BLACK_QUEENSIDE = 8
 };
 
-enum {
-	PAWN_WORTH   = 1,
-	KNIGHT_WORTH = 3,
-	BISHOP_WORTH = 3,
-	ROOK_WORTH   = 5,
-	QUEEN_WORTH  = 8, // 8 or 9
-	KING_WORTH   = 20 // Probably change later
-};
+// Using centipawns
+const int PIECE_VALUE[6] = {100, 320, 330, 500, 900, 0};
 
 enum { WHITE, BLACK };
 enum { PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING };
@@ -46,6 +45,10 @@ typedef struct {
 	int promotion;
 } Move;
 
+// Every position since the last capture or pawn move, oldest first
+Board history[256];
+int historyLength = 0;
+
 // Function definitions
 void loadFEN(Board *board, const char *fen);
 
@@ -54,26 +57,38 @@ uint64_t piecesOf(const Board *board, int color);
 int hasPiece(const Board *board, int color, int type, int file, int rank);
 int isSquareAttacked(const Board *board, int square, int by);
 int leftKingInCheck(const Board *board);
+int inCheck(const Board *board);
 
 void printBoard(const Board *board);
+void printMove(Move move);
 
 void makeMove(Board *board, int from, int to, int promotion);
+void playMove(Board *board, Move move);
 
+void addMove(Move *moves, int *count, int from, int to, int promotion);
 void addPawnMove(Move *moves, int *count, int from, int to);
 void generatePawnMoves(const Board *board, Move *moves, int *count);
 void generateSlidingMoves(const Board *board, Move *moves, int *count);
 void generateCastlingMoves(const Board *board, Move *moves, int *count);
-
-void addMove(Move *moves, int *count, int from, int to, int promotion);
 int generateMoves(const Board *board, Move *moves);
-void printMove(Move move);
 
 uint64_t perft(const Board *board, int depth);
 
-//int evaluate(const Board *board);
+int usableEnPassant(const Board *board);
+int samePosition(const Board *a, const Board *b);
+int timesSeen(const Board *board);
+
+int centerBonus(int square);
+int evaluate(const Board *board);
+
+void capturesFirst(const Board *board, Move *moves, int count);
+int negamax(const Board *board, int depth, int ply, int alpha, int beta);
+Move findBestMove(const Board *board, int depth, int *bestScore);
 
 // REMOVE THIS NOTE FROM "https://chessprogramming.org/Getting_Started -> UCI and Time Management":
 // The simplest, and surprisingly effective, way to manage time is to cap the search time at remaining time/20 + increment/2, after which the search aborts.
+
+// ---------- Board setup and printing ----------
 
 void loadFEN(Board *board, const char *fen) {
 	*board = (Board){0}; // Starts empty
@@ -81,7 +96,7 @@ void loadFEN(Board *board, const char *fen) {
 
 	while (*fen != '\0' && *fen != ' ') {
 		char c = *fen;
-		
+
 		if (c == '/') {
 			rank--;
 			file = 0;
@@ -127,7 +142,7 @@ void loadFEN(Board *board, const char *fen) {
 	}
 
 	fen++;
-	
+
 	if (*fen == '-') {
 		board->enPassantSquare = NO_SQUARE;
 		fen++;
@@ -140,17 +155,37 @@ void loadFEN(Board *board, const char *fen) {
 }
 
 char pieceAt(const Board *board, int square) {
-    const char *letters[2] = { "PNBRQK", "pnbrqk" };
-    uint64_t mask = 1ULL << square; // Only the bit for this square is set
+	const char *letters[2] = { "PNBRQK", "pnbrqk" };
+	uint64_t mask = 1ULL << square; // Only the bit for this square is set
 
-    for (int color = WHITE; color <= BLACK; color++) {
-        for (int type = PAWN; type <= KING; type++) {
-            if (board->pieces[color][type] & mask) {
-                return letters[color][type];
-            }
-        }
-    }
-    return '.';
+	for (int color = WHITE; color <= BLACK; color++) {
+		for (int type = PAWN; type <= KING; type++) {
+			if (board->pieces[color][type] & mask) {
+				return letters[color][type];
+			}
+		}
+	}
+	return '.';
+}
+
+void printBoard(const Board *board) {
+	// Rank 8 is printed first, so White ends up at the bottom
+	for (int rank = 7; rank >= 0; rank--) {
+		printf("%d  ", rank + 1);
+		for (int file = 0; file < 8; file++) { // a to h
+			printf("%c ", pieceAt(board, rank * 8 + file));
+		}
+		printf("\n");
+	}
+	printf("\n   a b c d e f g h\n");
+	printf("side: %d  castling: %d  enpassant square: %d  halfmoves: %d fullmoves: %d\n", board->sideToMove, board->castlingRights, board->enPassantSquare, board->halfMoveCounter, board->fullMoveCounter);
+}
+
+// Prints "e2e4", or "a7a8q" for a promotion
+void printMove(Move move) {
+	printf("%c%c%c%c", 'a' + move.from % 8, '1' + move.from / 8, 'a' + move.to % 8, '1' + move.to / 8);
+	if (move.promotion != NO_PROMOTION) printf("%c", "pnbrqk"[move.promotion]);
+	printf("\n");
 }
 
 uint64_t piecesOf(const Board *board, int color) {
@@ -175,7 +210,7 @@ int isSquareAttacked(const Board *board, int square, int by) {
 		{ 1,  2}, { 2,  1}, { 2, -1}, { 1, -2},
 		{-1, -2}, {-2, -1}, {-2,  1}, {-1,  2}
 	};
-	
+
 	// Four straight, then four diagonal
 	const int directions[8][2] = {
 		{1, 0}, {-1, 0}, {0, 1}, {0, -1},
@@ -208,6 +243,7 @@ int isSquareAttacked(const Board *board, int square, int by) {
 	return 0;
 }
 
+// After makeMove: did the player who just moved leave their king attacked?
 int leftKingInCheck(const Board *board) {
 	int mover = !board->sideToMove;
 	for (int square = 0; square < 64; square++) {
@@ -218,18 +254,14 @@ int leftKingInCheck(const Board *board) {
 	return 0;
 }
 
-void printBoard(const Board *board) {
-    // Rank 8 is printed first, so White ends up at the bottom
-    for (int rank = 7; rank >= 0; rank--) {
-        printf("%d  ", rank + 1);
-        for (int file = 0; file < 8; file++) { // a to h
-            printf("%c ", pieceAt(board, rank * 8 + file));
-        }
-        printf("\n");
-    }
-    printf("\n   a b c d e f g h\n");
-	printf("side: %d  castling: %d  enpassant square: %d  halfmoves: %d fullmoves: %d\n", board->sideToMove, board->castlingRights, board->enPassantSquare, board->halfMoveCounter, board->fullMoveCounter);
+// Is the side to move in check?
+int inCheck(const Board *board) {
+	Board flipped = *board;
+	flipped.sideToMove = !board->sideToMove;
+	return leftKingInCheck(&flipped);
 }
+
+// ---------- Making moves ----------
 
 void makeMove(Board *board, int from, int to, int promotion) {
 	uint64_t fromMask = 1ULL << from;
@@ -243,7 +275,7 @@ void makeMove(Board *board, int from, int to, int promotion) {
 	int isCapture = 0;
 
 	// Move piece, and remove any captured piece
-    for (int type = PAWN; type <= KING; type++) {
+	for (int type = PAWN; type <= KING; type++) {
 		if (board->pieces[us][type] & fromMask) {
 			board->pieces[us][type] &= ~fromMask;
 			board->pieces[us][type] |= toMask;
@@ -256,7 +288,7 @@ void makeMove(Board *board, int from, int to, int promotion) {
 
 	// En passant
 	if (isPawn && to == board->enPassantSquare) {
-		int victim = (us == WHITE) ? to -8 : to + 8;
+		int victim = (us == WHITE) ? to - 8 : to + 8;
 		board->pieces[them][PAWN] &= ~(1ULL << victim);
 	}
 
@@ -301,6 +333,20 @@ void makeMove(Board *board, int from, int to, int promotion) {
 	board->sideToMove = them;
 }
 
+// For real moves in a game. The search uses makeMove
+void playMove(Board *board, Move move) {
+	history[historyLength++] = *board;
+	makeMove(board, move.from, move.to, move.promotion);
+	if (board->halfMoveCounter == 0) historyLength = 0; // Nothing earlier can return
+}
+
+// ---------- Move generation ----------
+
+void addMove(Move *moves, int *count, int from, int to, int promotion) {
+	moves[*count] = (Move){from, to, promotion};
+	(*count)++;
+}
+
 void addPawnMove(Move *moves, int *count, int from, int to) {
 	if (to / 8 == 0 || to / 8 == 7) {
 		addMove(moves, count, from, to, QUEEN);
@@ -335,7 +381,7 @@ void generatePawnMoves(const Board *board, Move *moves, int *count) {
 		}
 
 		// Capturing
-		for (int side = -1; side <= 1;  side += 2) {
+		for (int side = -1; side <= 1; side += 2) {
 			int file = from % 8 + side;
 			if (file < 0 || file > 7) continue; // Off the board
 
@@ -414,11 +460,6 @@ void generateCastlingMoves(const Board *board, Move *moves, int *count) {
 	}
 }
 
-void addMove(Move *moves, int *count, int from, int to, int promotion) {
-	moves[*count] = (Move){from, to, promotion};
-	(*count)++;
-}
-
 int generateMoves(const Board *board, Move *moves) {
 	int count = 0;
 	int us = board->sideToMove;
@@ -469,12 +510,6 @@ int generateMoves(const Board *board, Move *moves) {
 	return count;
 }
 
-void printMove(Move move) {
-	printf("%c%c%c%c\n", 'a' + move.from % 8, '1' + move.from / 8, 'a' + move.to % 8,   '1' + move.to / 8);
-	if (move.promotion != NO_PROMOTION) printf("%c", "pnbrqk"[move.promotion]);
-	printf("\n");
-}
-
 uint64_t perft(const Board *board, int depth) {
 	if (depth == 0) return 1;
 
@@ -493,13 +528,194 @@ uint64_t perft(const Board *board, int depth) {
 	return nodes;
 }
 
+// ---------- Draw by repetition ----------
+
+// The en passant square only matters if a pawn can actually use it
+int usableEnPassant(const Board *board) {
+	int square = board->enPassantSquare;
+	if (square == NO_SQUARE) return NO_SQUARE;
+
+	int us = board->sideToMove;
+	int file = square % 8;
+	int rank = square / 8 + (us == WHITE ? -1 : 1);
+
+	if (hasPiece(board, us, PAWN, file - 1, rank)) return square;
+	if (hasPiece(board, us, PAWN, file + 1, rank)) return square;
+	return NO_SQUARE;
+}
+
+// The move counters don't matter here
+int samePosition(const Board *a, const Board *b) {
+	return a->sideToMove == b->sideToMove
+		&& a->castlingRights == b->castlingRights
+		&& memcmp(a->pieces, b->pieces, sizeof a->pieces) == 0
+		&& usableEnPassant(a) == usableEnPassant(b);
+}
+
+// How many times this position has occurred before
+int timesSeen(const Board *board) {
+	int seen = 0;
+	int oldest = historyLength - board->halfMoveCounter;
+
+	for (int i = historyLength - 1; i >= 0 && i >= oldest; i--) {
+		if (samePosition(board, &history[i])) seen++;
+	}
+	return seen;
+}
+
+// ---------- Evaluation and search ----------
+
+// 0 in the corners, up to 6 on the four center squares
+int centerBonus(int square) {
+	int file = square % 8;
+	int rank = square / 8;
+	int fileScore = (file < 4) ? file : 7 - file;
+	int rankScore = (rank < 4) ? rank : 7 - rank;
+	return fileScore + rankScore;
+}
+
+// Positive means the side to move is doing well
+int evaluate(const Board *board) {
+	int score = 0;
+
+	// Count material
+	for (int type = PAWN; type <= KING; type++) {
+		int white = __builtin_popcountll(board->pieces[WHITE][type]);
+		int black = __builtin_popcountll(board->pieces[BLACK][type]);
+		score += PIECE_VALUE[type] * (white - black);
+	}
+
+	// Knights and bishops are better near the center
+	for (int square = 0; square < 64; square++) {
+		uint64_t mask = 1ULL << square;
+		if ((board->pieces[WHITE][KNIGHT] | board->pieces[WHITE][BISHOP]) & mask) {
+			score += 5 * centerBonus(square);
+		}
+		if ((board->pieces[BLACK][KNIGHT] | board->pieces[BLACK][BISHOP]) & mask) {
+			score -= 5 * centerBonus(square);
+		}
+	}
+
+	return (board->sideToMove == WHITE) ? score : -score;
+}
+
+// Trying captures first means more branches get cut off
+void capturesFirst(const Board *board, Move *moves, int count) {
+	uint64_t enemies = piecesOf(board, !board->sideToMove);
+	int front = 0;
+
+	for (int i = 0; i < count; i++) {
+		if (enemies & (1ULL << moves[i].to)) {
+			Move temp = moves[front];
+			moves[front++] = moves[i];
+			moves[i] = temp;
+		}
+	}
+}
+
+int negamax(const Board *board, int depth, int ply, int alpha, int beta) {
+	// In the search, one repeat is enough to call it a draw
+	if (timesSeen(board) > 0) return 0;
+	if (board->halfMoveCounter >= 100 && !inCheck(board)) return 0;
+	if (depth == 0) return evaluate(board);
+
+	Move moves[256];
+	int count = generateMoves(board, moves);
+	capturesFirst(board, moves, count);
+	int legalMoves = 0;
+
+	history[historyLength++] = *board; // Part of the line being searched
+
+	for (int i = 0; i < count; i++) {
+		Board next = *board;
+		makeMove(&next, moves[i].from, moves[i].to, moves[i].promotion);
+		if (leftKingInCheck(&next)) continue;
+		legalMoves++;
+
+		// The window flips, because we swap sides
+		int score = -negamax(&next, depth - 1, ply + 1, -beta, -alpha);
+
+		if (score >= beta) {
+			alpha = beta;
+			break; // Not return, so historyLength-- still runs
+		}
+		if (score > alpha) alpha = score;
+	}
+
+	historyLength--;
+
+	if (legalMoves == 0) {
+		return inCheck(board) ? -MATE_SCORE + ply : 0; // Mate or stalemate
+	}
+	return alpha;
+}
+
+// Returns a move with from == to if there are no legal moves
+Move findBestMove(const Board *board, int depth, int *bestScore) {
+	Move moves[256];
+	int count = generateMoves(board, moves);
+	capturesFirst(board, moves, count);
+	Move bestMove = {0};
+	int alpha = -INFINITE_SCORE;
+
+	history[historyLength++] = *board;
+
+	for (int i = 0; i < count; i++) {
+		Board next = *board;
+		makeMove(&next, moves[i].from, moves[i].to, moves[i].promotion);
+		if (leftKingInCheck(&next)) continue;
+
+		int score = -negamax(&next, depth - 1, 1, -INFINITE_SCORE, -alpha);
+		if (score > alpha) {
+			alpha = score;
+			bestMove = moves[i];
+		}
+	}
+
+	historyLength--;
+
+	*bestScore = alpha;
+	return bestMove;
+}
+
 int main(void) {
 	Board board;
 	loadFEN(&board, START_FEN);
+	printBoard(&board);
 
-	for (int depth = 1; depth <= 4; depth++) {
+	// Testing
+	/*for (int depth = 1; depth <= 4; depth++) {
 		printf("depth %d: %llu\n", depth, (unsigned long long)perft(&board, depth));
+	}*/
+
+	historyLength = 0;
+	int halfMoves = 0;
+
+	while (1) {
+		int score;
+		Move best = findBestMove(&board, SEARCH_DEPTH, &score);
+
+		// Mate goes first, since it beats the 50-move rule
+		if (best.from == best.to) {
+			puts(inCheck(&board) ? "Checkmate" : "Stalemate");
+			break;
+		}
+		if (board.halfMoveCounter >= 100) {
+			puts("Draw: 50-move rule");
+			break;
+		}
+		if (timesSeen(&board) >= 2) {
+			puts("Draw: threefold repetition");
+			break;
+		}
+
+		printf("\nScore %d, plays ", score);
+		printMove(best);
+		playMove(&board, best);
+		printBoard(&board);
+		halfMoves++;
 	}
 
+	printf("Game lasted %d half-moves\n", halfMoves);
 	return 0;
 }
